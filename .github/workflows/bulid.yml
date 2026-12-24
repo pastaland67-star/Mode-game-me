@@ -2,9 +2,9 @@ name: Build TeamVisuals
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [ main, master, главный ]
   pull_request:
-    branches: [ main, master ]
+    branches: [ main, master, главный ]
   workflow_dispatch:
     inputs:
       create_release:
@@ -13,7 +13,7 @@ on:
         default: "false"
 
 env:
-  ZIP_NAME: "TeamVisuals-Guthub-ready.zip"
+  ZIP_NAME: "TeamVisuals-GitHub-ready.zip"
   MOD_NAME: "TeamVisuals"
   JAVA_VERSION: "8"
   GRADLE_VERSION: "4.10.3"
@@ -34,26 +34,33 @@ jobs:
           distribution: temurin
           java-version: ${{ env.JAVA_VERSION }}
 
-      - name: Cache Gradle
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.gradle/caches
-            ~/.gradle/wrapper
-          key: ${{ runner.os }}-gradle-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties') }}
-          restore-keys: |
-            ${{ runner.os }}-gradle-
+      - name: Debug repo
+        run: |
+          echo ">> PWD: $(pwd)"
+          echo ">> branch: $(git branch --show-current)"
+          echo ">> ls:"
+          ls -la
+          echo ">> zip files:"
+          find . -maxdepth 2 -iname "*.zip" -not -path "./.git/*"
 
       - name: Unpack ${{ env.ZIP_NAME }}
         run: |
           set -e
-          if [ ! -f "${ZIP_NAME}" ]; then
-            echo "::error::${ZIP_NAME} not found in repo root"
+          ZIP=""
+          if [ -f "${ZIP_NAME}" ]; then
+            ZIP="${ZIP_NAME}"
+          else
+            ZIP=$(find . -maxdepth 1 -iname "*.zip" | head -n 1)
+          fi
+          if [ -z "$ZIP" ] || [ ! -f "$ZIP" ]; then
+            echo "::error::No zip found in repo root"
             exit 1
           fi
+          echo ">> Using zip: $ZIP"
+
           rm -rf _unpack src/main/java
           mkdir -p src/main/java
-          unzip -o "${ZIP_NAME}" -d _unpack
+          unzip -o "$ZIP" -d _unpack
 
           echo ">> Top-level inside zip:"
           ls -la _unpack
@@ -73,16 +80,68 @@ jobs:
           COUNT=$(find src/main/java -name "*.java" | wc -l)
           echo ">> Total .java files: $COUNT"
           if [ "$COUNT" -eq 0 ]; then
-            echo "::error::No .java files after unpack. Check zip structure."
+            echo "::error::No .java files after unpack"
             exit 1
           fi
           find src/main/java -name "*.java" | head -n 30
+
+      - name: Ensure gradle files
+        run: |
+          set -e
+          if [ ! -f build.gradle ]; then
+            cat > build.gradle <<'EOF'
+          buildscript {
+              repositories {
+                  maven { url = "https://maven.minecraftforge.net" }
+                  maven { url = "https://repo.maven.apache.org/maven2" }
+                  mavenCentral()
+              }
+              dependencies {
+                  classpath group: "net.minecraftforge.gradle", name: "ForgeGradle", version: "2.3-SNAPSHOT"
+              }
+          }
+
+          apply plugin: "java"
+          apply plugin: "net.minecraftforge.gradle"
+
+          minecraft {
+              version = "1.12.2-14.23.5.2859"
+              runDir = "run"
+              mappings = "stable_39"
+          }
+
+          repositories {
+              mavenCentral()
+              maven { url = "https://maven.minecraftforge.net" }
+          }
+
+          jar {
+              manifest {
+                  attributes(
+                      "ModID": "visuals",
+                      "ModName": "TeamVisuals",
+                      "ModVersion": "2.0",
+                      "ForceLoadAsMod": "true"
+                  )
+              }
+          }
+
+          reobf {
+              jar { mappings = "stable_39" }
+          }
+          EOF
+          fi
+          if [ ! -f settings.gradle ]; then
+            echo 'rootProject.name = "TeamVisuals"' > settings.gradle
+          fi
+          echo ">> build.gradle:"
+          head -n 20 build.gradle || true
 
       - name: Setup Gradle wrapper
         run: |
           set -e
           if [ ! -f gradlew ] || [ ! -f gradle/wrapper/gradle-wrapper.jar ]; then
-            echo ">> gradlew missing, generating wrapper ${GRADLE_VERSION}"
+            echo ">> gradlew missing, downloading Gradle ${GRADLE_VERSION}"
             mkdir -p /tmp/gradle-dl
             curl -sSL "https://services.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip" -o /tmp/gradle-dl/gradle.zip
             unzip -q /tmp/gradle-dl/gradle.zip -d /tmp/gradle-dl
@@ -99,10 +158,10 @@ jobs:
       - name: Verify jar
         run: |
           set -e
-          ls -la build/libs
+          ls -la build/libs || true
           JAR=$(find build/libs -maxdepth 1 -name "*.jar" ! -name "*-sources.jar" ! -name "*-dev.jar" | head -n 1)
           if [ -z "$JAR" ]; then
-            echo "::error::No jar produced in build/libs"
+            echo "::error::No jar produced"
             exit 1
           fi
           echo ">> Built jar: $JAR"
