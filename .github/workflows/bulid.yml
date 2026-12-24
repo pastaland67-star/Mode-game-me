@@ -1,0 +1,144 @@
+name: Build TeamVisuals
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: "Создать GitHub Release с jar"
+        required: false
+        default: "false"
+
+env:
+  ZIP_NAME: "TeamVisuals-Guthub-ready.zip"
+  MOD_NAME: "TeamVisuals"
+  JAVA_VERSION: "8"
+  GRADLE_VERSION: "4.10.3"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up JDK 8
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-
+
+      - name: Unpack ${{ env.ZIP_NAME }}
+        run: |
+          set -e
+          if [ ! -f "${ZIP_NAME}" ]; then
+            echo "::error::${ZIP_NAME} not found in repo root"
+            exit 1
+          fi
+          rm -rf _unpack src/main/java
+          mkdir -p src/main/java
+          unzip -o "${ZIP_NAME}" -d _unpack
+
+          echo ">> Top-level inside zip:"
+          ls -la _unpack
+
+          if [ -d "_unpack/src/main/java" ]; then
+            cp -r _unpack/src/main/java/. src/main/java/
+          else
+            JAVA_DIR=$(find _unpack -type d -name java | head -n 1)
+            if [ -n "$JAVA_DIR" ]; then
+              cp -r "$JAVA_DIR"/. src/main/java/
+            else
+              cp -r _unpack/. src/main/java/
+            fi
+          fi
+          rm -rf _unpack
+
+          COUNT=$(find src/main/java -name "*.java" | wc -l)
+          echo ">> Total .java files: $COUNT"
+          if [ "$COUNT" -eq 0 ]; then
+            echo "::error::No .java files after unpack. Check zip structure."
+            exit 1
+          fi
+          find src/main/java -name "*.java" | head -n 30
+
+      - name: Setup Gradle wrapper
+        run: |
+          set -e
+          if [ ! -f gradlew ] || [ ! -f gradle/wrapper/gradle-wrapper.jar ]; then
+            echo ">> gradlew missing, generating wrapper ${GRADLE_VERSION}"
+            mkdir -p /tmp/gradle-dl
+            curl -sSL "https://services.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip" -o /tmp/gradle-dl/gradle.zip
+            unzip -q /tmp/gradle-dl/gradle.zip -d /tmp/gradle-dl
+            /tmp/gradle-dl/gradle-${GRADLE_VERSION}/bin/gradle wrapper --gradle-version ${GRADLE_VERSION} --distribution-type bin
+          fi
+          chmod +x gradlew
+          cat gradle/wrapper/gradle-wrapper.properties
+
+      - name: Build with Gradle
+        run: ./gradlew --no-daemon clean reobfJar
+        env:
+          GRADLE_OPTS: "-Dorg.gradle.daemon=false"
+
+      - name: Verify jar
+        run: |
+          set -e
+          ls -la build/libs
+          JAR=$(find build/libs -maxdepth 1 -name "*.jar" ! -name "*-sources.jar" ! -name "*-dev.jar" | head -n 1)
+          if [ -z "$JAR" ]; then
+            echo "::error::No jar produced in build/libs"
+            exit 1
+          fi
+          echo ">> Built jar: $JAR"
+
+      - name: Upload jar artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TeamVisuals-jar
+          path: build/libs/*.jar
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.create_release == 'true'
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download jar artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: TeamVisuals-jar
+          path: dist
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ github.run_number }}-${{ github.sha }}
+          name: TeamVisuals build ${{ github.run_number }}
+          body: |
+            Автоматическая сборка TeamVisuals.
+            Коммит: ${{ github.sha }}
+          files: dist/*.jar
+          draft: false
+          prerelease: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
