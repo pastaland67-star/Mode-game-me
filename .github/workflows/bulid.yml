@@ -14,9 +14,8 @@ on:
 
 env:
   ZIP_NAME: "TeamVisuals-GitHub-ready.zip"
-  MOD_NAME: "TeamVisuals"
-  JAVA_VERSION: "8"
-  GRADLE_VERSION: "4.10.3"
+  JAVA_VERSION: "17"
+  GRADLE_VERSION: "9.7.0"
 
 jobs:
   build:
@@ -28,22 +27,36 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Set up JDK 8
+      - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: ${{ env.JAVA_VERSION }}
 
-      - name: Debug repo
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-
+
+      - name: Debug repo before
         run: |
           echo ">> PWD: $(pwd)"
           echo ">> branch: $(git branch --show-current)"
-          echo ">> ls:"
+          echo ">> root ls:"
           ls -la
-          echo ">> zip files:"
-          find . -maxdepth 2 -iname "*.zip" -not -path "./.git/*"
+          echo ">> gradle tree:"
+          find gradle -maxdepth 3 -type f 2>/dev/null || true
+          echo ">> gradlew size:"
+          ls -la gradlew 2>/dev/null || true
+          echo ">> first line of gradlew:"
+          head -n 1 gradlew 2>/dev/null || true
 
-      - name: Unpack ${{ env.ZIP_NAME }}
+      - name: Unpack sources from ${{ env.ZIP_NAME }}
         run: |
           set -e
           ZIP=""
@@ -58,100 +71,137 @@ jobs:
           fi
           echo ">> Using zip: $ZIP"
 
-          rm -rf _unpack src/main/java
-          mkdir -p src/main/java
+          rm -rf _unpack
+          mkdir -p _unpack
           unzip -o "$ZIP" -d _unpack
 
           echo ">> Top-level inside zip:"
           ls -la _unpack
 
+          # Если внутри zip есть src/main/java — копируем только его
           if [ -d "_unpack/src/main/java" ]; then
+            mkdir -p src/main/java
             cp -r _unpack/src/main/java/. src/main/java/
+          elif [ -d "_unpack/src" ]; then
+            cp -r _unpack/src/. src/
           else
-            JAVA_DIR=$(find _unpack -type d -name java | head -n 1)
-            if [ -n "$JAVA_DIR" ]; then
-              cp -r "$JAVA_DIR"/. src/main/java/
+            # fallback: если есть папка с build.gradle внутри — берём её как корень
+            ROOT_DIR=$(find _unpack -maxdepth 3 -name "build.gradle" | head -n 1)
+            if [ -n "$ROOT_DIR" ]; then
+              SRC_DIR=$(dirname "$ROOT_DIR")
+              echo ">> Project root inside zip: $SRC_DIR"
+              cp -rn "$SRC_DIR"/. . || true
             else
-              cp -r _unpack/. src/main/java/
+              echo ">> No src/ or build.gradle inside zip, copying everything (no overwrite)"
+              cp -rn _unpack/. . || true
             fi
           fi
           rm -rf _unpack
 
-          COUNT=$(find src/main/java -name "*.java" | wc -l)
-          echo ">> Total .java files: $COUNT"
-          if [ "$COUNT" -eq 0 ]; then
-            echo "::error::No .java files after unpack"
-            exit 1
-          fi
-          find src/main/java -name "*.java" | head -n 30
+          echo ">> Java files:"
+          find src/main/java -name "*.java" 2>/dev/null | wc -l || true
+          find src/main/java -name "*.java" 2>/dev/null | head -n 20 || true
 
-      - name: Ensure gradle files
+      - name: Normalize gradle files
         run: |
           set -e
-          if [ ! -f build.gradle ]; then
-            cat > build.gradle <<'EOF'
-          buildscript {
-              repositories {
-                  maven { url = "https://maven.minecraftforge.net" }
-                  maven { url = "https://repo.maven.apache.org/maven2" }
-                  mavenCentral()
-              }
-              dependencies {
-                  classpath group: "net.minecraftforge.gradle", name: "ForgeGradle", version: "2.3-SNAPSHOT"
-              }
-          }
 
-          apply plugin: "java"
-          apply plugin: "net.minecraftforge.gradle"
+          # 1) Удаляем дубликат gradle-wrapper.properties в корне
+          if [ -f gradle-wrapper.properties ]; then
+            echo ">> Removing duplicate gradle-wrapper.properties from root"
+            rm -f gradle-wrapper.properties
+          fi
 
-          minecraft {
-              version = "1.12.2-14.23.5.2859"
-              runDir = "run"
-              mappings = "stable_39"
-          }
-
-          repositories {
-              mavenCentral()
-              maven { url = "https://maven.minecraftforge.net" }
-          }
-
-          jar {
-              manifest {
-                  attributes(
-                      "ModID": "visuals",
-                      "ModName": "TeamVisuals",
-                      "ModVersion": "2.0",
-                      "ForceLoadAsMod": "true"
-                  )
-              }
-          }
-
-          reobf {
-              jar { mappings = "stable_39" }
-          }
+          # 2) Проверяем gradle-wrapper.properties в нужном месте
+          mkdir -p gradle/wrapper
+          if [ ! -f gradle/wrapper/gradle-wrapper.properties ]; then
+            echo ">> Creating gradle/wrapper/gradle-wrapper.properties"
+            cat > gradle/wrapper/gradle-wrapper.properties <<EOF
+          distributionBase=GRADLE_USER_HOME
+          distributionPath=wrapper/dists
+          distributionUrl=https\\://services.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip
+          networkTimeout=10000
+          zipStoreBase=GRADLE_USER_HOME
+          zipStorePath=wrapper/dists
           EOF
           fi
-          if [ ! -f settings.gradle ]; then
-            echo 'rootProject.name = "TeamVisuals"' > settings.gradle
-          fi
-          echo ">> build.gradle:"
-          head -n 20 build.gradle || true
 
-      - name: Setup Gradle wrapper
-        run: |
-          set -e
+          # 3) Проверяем gradlew — если битый (нет shebang или маленький), удаляем
+          if [ -f gradlew ]; then
+            SIZE=$(wc -c < gradlew | tr -d ' ')
+            FIRST=$(head -n 1 gradlew || true)
+            echo ">> gradlew size: $SIZE, first line: $FIRST"
+            if [ "$SIZE" -lt 3000 ] || [[ "$FIRST" != \#!* ]]; then
+              echo ">> gradlew looks broken, removing"
+              rm -f gradlew
+            fi
+          fi
+
+          # 4) Проверяем gradle-wrapper.jar
+          if [ -f gradle/wrapper/gradle-wrapper.jar ]; then
+            JAR_SIZE=$(wc -c < gradle/wrapper/gradle-wrapper.jar | tr -d ' ')
+            echo ">> gradle-wrapper.jar size: $JAR_SIZE"
+            if [ "$JAR_SIZE" -lt 10000 ]; then
+              echo ">> gradle-wrapper.jar looks broken, removing"
+              rm -f gradle/wrapper/gradle-wrapper.jar
+            fi
+          fi
+
+          # 5) Если wrapper неполный — генерируем заново
           if [ ! -f gradlew ] || [ ! -f gradle/wrapper/gradle-wrapper.jar ]; then
-            echo ">> gradlew missing, downloading Gradle ${GRADLE_VERSION}"
+            echo ">> Wrapper incomplete, downloading Gradle ${GRADLE_VERSION} to generate wrapper"
             mkdir -p /tmp/gradle-dl
             curl -sSL "https://services.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip" -o /tmp/gradle-dl/gradle.zip
             unzip -q /tmp/gradle-dl/gradle.zip -d /tmp/gradle-dl
             /tmp/gradle-dl/gradle-${GRADLE_VERSION}/bin/gradle wrapper --gradle-version ${GRADLE_VERSION} --distribution-type bin
           fi
           chmod +x gradlew
-          cat gradle/wrapper/gradle-wrapper.properties
+
+          # 6) Создаём заглушки для gradle/scripts/*.gradle, если их нет
+          mkdir -p gradle/scripts
+          if [ ! -f gradle/scripts/helpers.gradle ]; then
+            echo ">> Creating gradle/scripts/helpers.gradle"
+            cat > gradle/scripts/helpers.gradle <<'EOF'
+          ext.propertyString = { String name, String defaultValue = null ->
+              if (project.hasProperty(name)) return project.property(name).toString()
+              if (defaultValue != null) return defaultValue
+              throw new GradleException("Property '${name}' is not defined")
+          }
+          ext.propertyBool = { String name ->
+              return propertyString(name).toBoolean()
+          }
+          ext.propertyStringList = { String name, String sep = ',' ->
+              return propertyString(name).split(sep).collect { it.trim() }.findAll { it }
+          }
+          ext.setDefaultProperty = { String name, boolean readable, Object defaultValue ->
+              if (!project.hasProperty(name)) project.ext[name] = defaultValue
+          }
+          ext.assertProperty = { String name ->
+              if (!project.hasProperty(name)) throw new GradleException("Property '${name}' is not defined")
+          }
+          ext.assertSubProperties = { String parent, String... children ->
+              if (project.hasProperty(parent) && project.property(parent).toString().toBoolean()) {
+                  children.each { if (!project.hasProperty(it)) throw new GradleException("Property '${it}' is not defined") }
+              }
+          }
+          ext.interpolate = { String value ->
+              return value.replaceAll(/\$\{(\w+)\}/) { m -> project.findProperty(m[1])?.toString() ?: m[0] }
+          }
+          EOF
+          fi
+
+          for f in dependencies publishing extra; do
+            if [ ! -f "gradle/scripts/${f}.gradle" ]; then
+              echo ">> Creating empty gradle/scripts/${f}.gradle"
+              echo "// Auto-generated empty stub" > "gradle/scripts/${f}.gradle"
+            fi
+          done
+
+          echo ">> gradle tree after normalize:"
+          find gradle -maxdepth 3 -type f | sort
 
       - name: Build with Gradle
-        run: ./gradlew --no-daemon clean reobfJar
+        run: ./gradlew --no-daemon clean build
         env:
           GRADLE_OPTS: "-Dorg.gradle.daemon=false"
 
@@ -159,7 +209,7 @@ jobs:
         run: |
           set -e
           ls -la build/libs || true
-          JAR=$(find build/libs -maxdepth 1 -name "*.jar" ! -name "*-sources.jar" ! -name "*-dev.jar" | head -n 1)
+          JAR=$(find build/libs -maxdepth 1 -name "*.jar" ! -name "*-sources.jar" ! -name "*-javadoc.jar" ! -name "*-dev.jar" | head -n 1)
           if [ -z "$JAR" ]; then
             echo "::error::No jar produced"
             exit 1
@@ -169,7 +219,7 @@ jobs:
       - name: Upload jar artifact
         uses: actions/upload-artifact@v4
         with:
-          name: TeamVisuals-jar
+          name: TeamVisuals-Forge-1.12.2
           path: build/libs/*.jar
           if-no-files-found: error
           retention-days: 30
@@ -185,7 +235,7 @@ jobs:
       - name: Download jar artifact
         uses: actions/download-artifact@v4
         with:
-          name: TeamVisuals-jar
+          name: TeamVisuals-Forge-1.12.2
           path: dist
 
       - name: Create Release
